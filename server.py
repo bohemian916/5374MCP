@@ -183,6 +183,23 @@ def suggest_towns(name: str, limit: int = 8) -> list[str]:
     return sorted([town for town in candidates if folded in normalize_name(town).lower()])[:limit]
 
 
+def resolve_suggested_area_id(candidates: list[str]) -> tuple[int | None, str | None]:
+    area_ids: set[int] = set()
+    for candidate in candidates:
+        area_id, _ = resolve_area_candidates(candidate)
+        if area_id is None:
+            return None, None
+        area_ids.add(area_id)
+
+    if len(area_ids) != 1:
+        return None, None
+
+    area_id = next(iter(area_ids))
+    message = "候補は複数ありますが、すべて同じ地区に対応しています。\n"
+    message += f"候補: {'、'.join(candidates)}"
+    return area_id, message
+
+
 def extract_first_number(value: str) -> int | None:
     digits = []
     for char in value:
@@ -230,6 +247,19 @@ def rule_matches(value: str, rule: str) -> bool:
     return normalized_value == normalized_rule or normalized_value in normalized_rule or normalized_rule in normalized_value
 
 
+def build_grouped_rule_lines(grouped: dict[int, list[TownRule]]) -> list[str]:
+    lines: list[str] = []
+    for area_id in sorted(grouped):
+        district_name = AREA_NAMES.get(area_id, grouped[area_id][0].district_name)
+        lines.append(f"- {district_name} (area_id: {area_id})")
+        for rule in grouped[area_id][:5]:
+            if rule.has_conditions:
+                lines.append(f"  - {rule.describe()}")
+        if len(grouped[area_id]) > 5:
+            lines.append("  - ほかにも条件があります")
+    return lines
+
+
 def resolve_area_candidates(name: str, block: str = "", address: str = "") -> tuple[int | None, str | None]:
     normalized = normalize_name(name)
 
@@ -254,6 +284,12 @@ def resolve_area_candidates(name: str, block: str = "", address: str = "") -> tu
 
     unique_area_ids = sorted({rule.area_id for rule in rules})
     if len(unique_area_ids) == 1:
+        if len(rules) > 1 and any(rule.has_conditions for rule in rules):
+            grouped = {unique_area_ids[0]: rules}
+            lines = [f"「{name.strip()}」には複数の条件がありますが、すべて同じ地区に対応しています。"]
+            lines.extend(build_grouped_rule_lines(grouped))
+            lines.append("")
+            return unique_area_ids[0], "\n".join(lines)
         return unique_area_ids[0], None
 
     grouped: dict[int, list[TownRule]] = {}
@@ -261,14 +297,7 @@ def resolve_area_candidates(name: str, block: str = "", address: str = "") -> tu
         grouped.setdefault(rule.area_id, []).append(rule)
 
     lines = [f"「{name.strip()}」は複数の地区にまたがっています。"]
-    for area_id in sorted(grouped):
-        district_name = AREA_NAMES.get(area_id, grouped[area_id][0].district_name)
-        lines.append(f"- {district_name} (area_id: {area_id})")
-        for rule in grouped[area_id][:5]:
-            if rule.has_conditions:
-                lines.append(f"  - {rule.describe()}")
-        if len(grouped[area_id]) > 5:
-            lines.append("  - ほかにも条件があります")
+    lines.extend(build_grouped_rule_lines(grouped))
     lines.append("必要なら `block` と `address` を指定して絞り込んでください。")
     return None, "\n".join(lines)
 
@@ -286,11 +315,17 @@ async def get_garbage_days(town_name: str, block: str = "", address: str = "") -
             return resolution_message
         suggestions = suggest_towns(normalized)
         if suggestions:
-            return (
-                f"「{normalized}」は見つかりませんでした。"
-                f"候補: {'、'.join(suggestions)}"
-            )
-        return f"「{normalized}」は見つかりませんでした。CSVにある街名を指定してください。"
+            suggested_area_id, suggestion_message = resolve_suggested_area_id(suggestions)
+            if suggested_area_id is not None:
+                area_id = suggested_area_id
+                resolution_message = f"「{normalized}」は見つかりませんでした。\n{suggestion_message}"
+            else:
+                return (
+                    f"「{normalized}」は見つかりませんでした。"
+                    f"候補: {'、'.join(suggestions)}"
+                )
+        if area_id is None:
+            return f"「{normalized}」は見つかりませんでした。CSVにある街名を指定してください。"
 
     try:
         payload = await fetch_area_data(area_id)
@@ -302,13 +337,19 @@ async def get_garbage_days(town_name: str, block: str = "", address: str = "") -
     html_entries = payload.get("html") or []
     entries = parse_html_entries(html_entries)
 
-    lines = [
-        f"街名: {area}",
-        f"area_id: {area_id}",
-        f"データ更新時刻(ms): {update_at}",
-        "",
-        "直近の収集予定:",
-    ]
+    lines = []
+    if resolution_message:
+        lines.extend([resolution_message.rstrip(), ""])
+
+    lines.extend(
+        [
+            f"街名: {area}",
+            f"area_id: {area_id}",
+            f"データ更新時刻(ms): {update_at}",
+            "",
+            "直近の収集予定:",
+        ]
+    )
 
     if not entries:
         lines.append("情報が見つかりませんでした。")
